@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rose.py</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  #stage { position: relative; width: min(100vw, 56.25vh); height: min(100vh, 177.7778vw); }
+  canvas { position: absolute; left: 0; width: 100%; display: block; }
+  #gl { top: 0; height: 68.0208%; }
+  #ui { bottom: 0; height: 31.9792%; }
+  #veil { position: absolute; inset: 0; background: #000; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="gl" aria-label="Rotating pink glyph rose"></canvas><canvas id="ui"></canvas><div id="veil"></div></div>
+<script>
+(() => {
+'use strict';
+
+/* ---------- config & math ---------- */
+const W = 540, H = 960, SPLIT = 653, DURATION = 38, FRAMES = 900;
+const GOLDEN = Math.PI * (3 - Math.sqrt(5)), TAU = Math.PI * 2;
+const MONO = '"JetBrains Mono","Cascadia Code",Consolas,Menlo,"DejaVu Sans Mono",monospace';
+const CHARS = '01{}[]()<>=+*#%&$@;:/\\|~^xo';
+const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const span = (u, a, b) => clamp((u - a) / (b - a));
+const ease = t => t * t * t * (t * (t * 6 - 15) + 10);
+const rng = seed => () => {
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+
+/* ---------- WebGL ---------- */
+const glCanvas = document.getElementById('gl'), ui = document.getElementById('ui');
+const ctx = ui.getContext('2d'), veilEl = document.getElementById('veil');
+const gl = glCanvas.getContext('webgl', { alpha: false, antialias: true, powerPreference: 'high-performance' });
+if (!gl) { document.body.textContent = 'WebGL tidak tersedia di browser ini.'; return; }
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s); gl.deleteShader(s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+const COMMON = `
+attribute vec3 pos; attribute vec4 col; varying vec4 vCol;
+uniform float scan;
+vec4 place(float bias) { return vec4(pos.x / 270.0 - 1.0, 1.0 - pos.y / 326.5, -(pos.z + bias) / 600.0, 1.0); }
+vec4 tone() { float d = (pos.y - scan) / 26.0; return vec4(col.rgb * (1.0 + 0.7 * exp(-d * d)), col.a); }`;
+const meshProg = program(
+  COMMON + 'void main() { gl_Position = place(0.0); vCol = tone(); }',
+  'precision mediump float; varying vec4 vCol; void main() { gl_FragColor = vCol; }');
+const glyphProg = program(
+  COMMON + `attribute float size, ch; uniform float px, grow, bias; varying float vCh;
+  void main() { gl_Position = place(bias); gl_PointSize = size * px * grow; vCol = tone(); vCh = ch; }`,
+  `precision mediump float; varying vec4 vCol; varying float vCh; uniform sampler2D atlas; uniform float halo;
+  void main() {
+    if (halo > 0.0) {
+      float d = 1.0 - length(gl_PointCoord - 0.5) * 2.0;
+      gl_FragColor = vec4(vCol.rgb, max(d, 0.0) * d * halo * vCol.a); return;
+    }
+    vec2 cell = vec2(mod(vCh, 8.0), floor(vCh / 8.0));
+    float a = texture2D(atlas, (cell + gl_PointCoord) / vec2(8.0, 4.0)).a * vCol.a;
+    if (a < 0.22) discard;
+    gl_FragColor = vec4(vCol.rgb, a);
+  }`);
+
+/* glyph atlas */
+const sheet = Object.assign(document.createElement('canvas'), { width: 512, height: 256 });
+const sg = sheet.getContext('2d');
+sg.font = `bold 56px ${MONO}`; sg.textAlign = 'center'; sg.textBaseline = 'middle'; sg.fillStyle = '#fff';
+for (let i = 0; i < CHARS.length; i++) sg.fillText(CHARS[i], (i % 8) * 64 + 32, Math.floor(i / 8) * 64 + 34);
+gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sheet);
+gl.generateMipmap(gl.TEXTURE_2D);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+
+/* fixed buffers: nothing is allocated per frame */
+function makeBatch(stride, max, prog, layout) {
+  const data = new Float32Array(stride * max), buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, data.byteLength, gl.DYNAMIC_DRAW);
+  const attrs = layout.map(([name, n, off]) => [gl.getAttribLocation(prog, name), n, off]);
+  return { data, buffer, attrs, stride, max, count: 0 };
+}
+const points = makeBatch(9, 30000, glyphProg, [['pos', 3, 0], ['col', 4, 3], ['size', 1, 7], ['ch', 1, 8]]);
+const mesh = makeBatch(7, 60000, meshProg, [['pos', 3, 0], ['col', 4, 3]]);
+function bind(b) {
+  for (let i = 0; i < 4; i++) gl.disableVertexAttribArray(i);
+  gl.bindBuffer(gl.ARRAY_BUFFER, b.buffer);
+  for (const [loc, n, off] of b.attrs) {
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, n, gl.FLOAT, false, b.stride * 4, off * 4);
+  }
+}
+function dot(x, y, z, r, g, b, a, size, ch) {
+  if (points.count >= points.max) return;
+  const d = points.data; let o = points.count++ * 9;
+  d[o++] = x; d[o++] = y; d[o++] = z; d[o++] = r; d[o++] = g; d[o++] = b; d[o++] = a; d[o++] = size; d[o] = ch;
+}
+function vert(p, i, r, g, b) {
+  if (mesh.count >= mesh.max) return;
+  const d = mesh.data; let o = mesh.count++ * 7;
+  d[o++] = p[i]; d[o++] = p[i + 1]; d[o++] = p[i + 2]; d[o++] = r; d[o++] = g; d[o++] = b; d[o] = 1;
+}
+
+/* ---------- geometry ---------- */
+const rand = rng(5025);
+const sample = (u, v) => ({ u, v, jx: rand() - 0.5, jy: rand() - 0.5, c: (rand() * CHARS.length) | 0, n: rand() });
+
+const RINGS = [ // count, radius, height, halfAngle, curl, cols, rows
+  [3, 17, 80, 1.50, -5, 12, 15], [4, 30, 83, 1.10, -4, 14, 17], [5, 47, 77, 0.90, 1, 16, 18],
+  [5, 68, 66, 0.88, 9, 20, 20], [6, 90, 49, 0.74, 17, 22, 20], [7, 112, 31, 0.64, 23, 23, 20]];
+const petals = [];
+let spiral = 0;
+RINGS.forEach(([n, R, Ht, half, curl, cols, rows], ring) => {
+  for (let k = 0; k < n; k++, spiral++) {
+    const pts = [];
+    for (let i = 0; i < cols; i++) for (let j = 0; j < rows; j++)
+      pts.push(sample(i / (cols - 1) * 2 - 1, (j + 0.5 * (i & 1)) / (rows - 0.5)));
+    petals.push({ ring, R: R * (0.94 + rand() * 0.12), Ht: Ht * (0.92 + rand() * 0.16),
+      half, curl, theta: spiral * GOLDEN + rand() * 0.2, phase: rand() * TAU, pts });
+  }
+});
+const stem = [];
+for (let i = 0; i < 170; i++) for (let k = 0; k < 11; k++) stem.push(sample(k / 11 * TAU, i / 169));
+const LEAVES = [
+  { at: 0.27, az: 3.45, len: 138, wid: 38, delay: 0 },
+  { at: 0.47, az: 0.25, len: 126, wid: 35, delay: 0.25 },
+  { at: 0.68, az: 2.00, len: 94, wid: 27, delay: 0.5 }];
+LEAVES.forEach(l => {
+  l.pts = [];
+  for (let i = 0; i < 40; i++) for (let j = 0; j < 19; j++) l.pts.push(sample(j / 18 * 2 - 1, i / 39));
+});
+const motes = Array.from({ length: 150 }, () => ({
+  offset: rand(), turns: 4 + (rand() * 4 | 0), a: rand() * TAU, r: 30 + rand() * 105,
+  rise: 50 + rand() * 130, c: (rand() * CHARS.length) | 0, green: rand() < 0.14, size: 6 + rand() * 5 }));
+
+/* ---------- camera ---------- */
+const cam = { spin: 0, sway: 0, hx: 0, hy: 0, hz: 0 };
+const out = { x: 0, y: 0, z: 0 };
+function project(x, y, z) {                    // world (y up) -> screen
+  const f = 1100 / (1100 - z);
+  out.x = 270 + x * f; out.y = 292 - y * f; out.z = z;
+}
+function plantSpace(x, y, z) {                 // turntable around the vertical axis
+  const c = Math.cos(cam.spin), s = Math.sin(cam.spin);
+  const rx = x * c + z * s, rz = z * c - x * s;
+  project(rx, y * 0.99 - rz * 0.14, rz * 0.99 + y * 0.14);
+}
+const TILT = 0.74, CT = Math.cos(TILT), ST = Math.sin(TILT);
+function headSpace(x, y, z) {                  // flower spins on its own axis, tipped to camera
+  project(cam.hx + x, cam.hy + y * CT - z * ST, cam.hz + z * CT + y * ST);
+}
+
+const P = [[0, -385, 0], [-34, -262, 16], [42, -150, -18], [8, -8, 0]];
+const sp = { x: 0, y: 0, z: 0 };
+function stemAt(s) {
+  const m = 1 - s, a = m * m * m, b = 3 * m * m * s, c = 3 * m * s * s, d = s * s * s;
+  sp.x = a * P[0][0] + b * P[1][0] + c * P[2][0] + d * P[3][0] + cam.sway * s * s;
+  sp.y = a * P[0][1] + b * P[1][1] + c * P[2][1] + d * P[3][1];
+  sp.z = a * P[0][2] + b * P[1][2] + c * P[2][2] + d * P[3][2];
+}
+
+function buildStem(u, jit) {
+  const g = ease(span(u, 0, 0.14));
+  for (const p of stem) {
+    if (p.v > g) continue;
+    stemAt(p.v);
+    const rad = lerp(8.5, 5.5, p.v) * clamp((g - p.v) * 12 + (g < 1 ? 0.3 : 1));
+    plantSpace(sp.x + Math.cos(p.u) * rad + p.jx * jit, sp.y + p.jy * jit, sp.z + Math.sin(p.u) * rad);
+    const l = clamp(0.5 + 0.5 * Math.sin(p.u + cam.spin + 0.9) + (p.n - 0.5) * 0.4);
+    dot(out.x, out.y, out.z, 0.07 + 0.22 * l, 0.42 + 0.5 * l, 0.2 + 0.3 * l, 1, 8, p.c);
+  }
+}
+
+/* grid surfaces shared by leaves, sepals and petals */
+const NU = 14, NV = 14;
+const grid = new Float32Array((NU + 1) * (NV + 1) * 3);
+function surface(fn, shade) {
+  let o = 0;
+  for (let j = 0; j <= NV; j++) for (let i = 0; i <= NU; i++) {
+    fn(i / NU * 2 - 1, j / NV); grid[o++] = out.x; grid[o++] = out.y; grid[o++] = out.z;
+  }
+  for (let j = 0; j < NV; j++) for (let i = 0; i < NU; i++) {
+    const a = (j * (NU + 1) + i) * 3, b = a + 3, c = a + (NU + 1) * 3, d = c + 3;
+    const low = shade(j / NV), high = shade((j + 1) / NV);
+    vert(grid, a, low[0], low[1], low[2]); vert(grid, b, low[0], low[1], low[2]); vert(grid, c, high[0], high[1], high[2]);
+    vert(grid, b, low[0], low[1], low[2]); vert(grid, d, high[0], high[1], high[2]); vert(grid, c, high[0], high[1], high[2]);
+  }
+}
+const rgb = [0, 0, 0];
+const colour = (r, g, b) => { rgb[0] = r; rgb[1] = g; rgb[2] = b; return rgb; };
+
+let leaf, leafG, leafDir, bx, by, bz;
+function leafPoint(pu, pv) {
+  const teeth = 1 + 0.18 * (((pv * 11) % 1) - 0.5);
+  const half = leaf.wid * Math.pow(Math.sin(Math.PI * Math.pow(pv * 0.999, 0.78)), 0.85) * teeth * leafG;
+  const along = pv * leaf.len * leafG;
+  const c = Math.cos(leafDir), s = Math.sin(leafDir);
+  const lift = (along * 0.5 - pv * pv * 58 * leafG) + Math.abs(pu) * half * 0.22;
+  plantSpace(bx + c * along - s * pu * half, by + lift, bz + s * along + c * pu * half);
+}
+const leafShade = v => colour((0.015 + 0.02 * v), (0.11 + 0.14 * v), (0.05 + 0.06 * v));
+function buildLeaves(u, time, jit) {
+  for (const l of LEAVES) {
+    const g = ease(span(u, 0.11 + l.delay * 0.07, 0.25 + l.delay * 0.07));
+    if (g <= 0) continue;
+    stemAt(l.at); bx = sp.x; by = sp.y; bz = sp.z;
+    leaf = l; leafG = g; leafDir = l.az + Math.sin(time * 1.3 + l.at * 9) * 0.035;
+    surface(leafPoint, leafShade);
+    for (const p of l.pts) {
+      const au = Math.abs(p.u), rib = au < 0.07, edge = au > 0.86;
+      if (!rib && !edge && (p.v * 7.5 - au * 1.9 + 8) % 1 < 0.17) continue;
+      leafPoint(p.u, p.v);
+      const k = rib ? 1 : edge ? 0.8 : 0.3 + p.n * 0.4;
+      dot(out.x + p.jx * jit, out.y + p.jy * jit, out.z, 0.08 + 0.34 * k, 0.45 + 0.5 * k, 0.22 + 0.4 * k, g, 7.6, p.c);
+    }
+  }
+}
+
+let sepalTheta, sepalG;
+function sepalPoint(pu, pv) {
+  const th = sepalTheta + pu * 0.34 * (1 - pv), rho = (8 + pv * 74) * sepalG;
+  headSpace(Math.sin(th) * rho, (15 * Math.sin(pv * Math.PI * 0.8) - 32 * pv * pv) * sepalG - 7, Math.cos(th) * rho);
+}
+const sepalShade = v => colour(0.02, 0.2 + 0.2 * v, 0.09 + 0.08 * v);
+function buildSepals(u) {
+  sepalG = ease(span(u, 0.20, 0.32));
+  if (sepalG <= 0) return;
+  for (let k = 0; k < 5; k++) { sepalTheta = k / 5 * TAU + 0.35 + cam.spin;
+    surface(sepalPoint, sepalShade);
+    for (let i = 0; i < 24; i++) for (let j = -3; j <= 3; j++) {
+      sepalPoint(j / 3, i / 23);
+      const k = j ? 0.35 + 0.1 * ((i + j) & 3) : 0.9;
+      dot(out.x, out.y, out.z, 0.08 + 0.25 * k, 0.4 + 0.55 * k, 0.2 + 0.35 * k, sepalG, 7, (i * 5 + j + 40) % CHARS.length);
+    }
+  }
+}
+
+let pt, t, open, scale, reach;
+function petalPoint(pu, pv) {
+  const au = Math.abs(pu), v = pv * reach * (1 - 0.24 * au * au * au);
+  const width = pt.half * (0.34 + 0.66 * Math.sin(Math.min(1, v * 1.25) * Math.PI / 2));
+  const lip = Math.max(0, v - 0.68) / 0.32;
+  const ruffle = Math.sin(pu * 7.5 + pt.phase) * v * v * v * (1.2 + pt.ring * 0.75);
+  let rho = pt.R * Math.pow(Math.sin(v * Math.PI * 0.56), 0.72) * (1 + 0.1 * pu) + pt.curl * lip * lip * (1 - 0.5 * au);
+  let y = pt.Ht * Math.pow(v, 1.55) - pt.curl * 0.55 * lip * lip + ruffle;
+  rho = lerp(rho * 0.38, rho, open) * scale;
+  y = lerp(y * 1.18, y, open) * scale;
+  const th = pt.theta + cam.spin + pu * width * lerp(1.15, 1, open);
+  headSpace(Math.sin(th) * rho, y, Math.cos(th) * rho);
+}
+let lit = 0, appear = 0;
+const pinkG = k => k * k * 0.54, pinkB = k => k * 0.34 + k * k * 0.36;
+const petalShade = v => {
+  const k = (0.07 + v * v * (0.36 + 0.14 * lit)) * appear;
+  return colour(k, pinkG(k), pinkB(k));
+};
+function buildRose(u, breathe, jit) {
+  const tight = ease(span(u, 0.50, 0.65));
+  for (pt of petals) {
+    const start = 0.23 + pt.ring * 0.026;
+    t = span(u, start, start + 0.18);
+    if (t <= 0) continue;
+    open = ease(t); appear = ease(span(t, 0, 0.45));
+    scale = breathe * (0.3 + 0.7 * open); reach = ease(span(t, 0, 0.8)) * 0.96 + 0.04;
+    lit = Math.cos(pt.theta + cam.spin + 0.7);
+    surface(petalPoint, petalShade);
+    const size = 0.55 + 0.45 * open;
+    for (const p of pt.pts) {
+      petalPoint(p.u, p.v);
+      let k = 0.34 + p.v * p.v * 0.56 + lit * 0.1 + (p.n - 0.5) * 0.3 * (1.5 - tight);
+      if (Math.abs(p.u) < 0.08) k += 0.12 * tight;
+      k = clamp(k) * appear;
+      dot(out.x + p.jx * jit, out.y + p.jy * jit, out.z, k, pinkG(k), pinkB(k), 1, lerp(8.2, 7.2, tight) * size, p.c);
+    }
+    const n = 18 + pt.ring * 9, k = (0.86 + 0.14 * clamp(lit + 0.5)) * appear;
+    for (let i = 0; i <= n; i++) {                 // bright rim draws each petal edge
+      petalPoint(i / n * 2 - 1, 1);
+      const p = pt.pts[(i * 17) % pt.pts.length];
+      dot(out.x + p.jx * jit, out.y + p.jy * jit, out.z + 1, k, pinkG(k), pinkB(k), 1, lerp(9, 8, tight) * size, p.c);
+    }
+  }
+}
+function buildMotes(u) {
+  const amount = ease(span(u, 0.34, 0.66));
+  if (amount <= 0) return;
+  for (const m of motes) {
+    const age = (u * m.turns * 2 + m.offset) % 1, a = m.a + cam.spin + age * 0.9;
+    headSpace(Math.sin(a) * m.r, 20 + m.rise * age, Math.cos(a) * m.r);
+    const g = m.green;
+    dot(out.x, out.y, out.z, g ? 0.3 : 1, g ? 0.85 : 0.48, g ? 0.5 : 0.68, Math.sin(age * Math.PI) * amount * 0.9,
+        m.size * (1 - age * 0.35), m.c);
+  }
+}
+
+/* ---------- draw ---------- */
+let pixel = 1;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  for (const c of [glCanvas, ui]) {
+    c.width = Math.max(1, Math.round(c.clientWidth * dpr));
+    c.height = Math.max(1, Math.round(c.clientHeight * dpr));
+  }
+  pixel = glCanvas.width / W;
+}
+function uniform(prog, name, value) { gl.uniform1f(gl.getUniformLocation(prog, name), value); }
+
+function drawPlant(scan) {
+  gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+  gl.clearColor(0, 0, 0, 1); gl.depthMask(true);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+  gl.useProgram(meshProg); uniform(meshProg, 'scan', scan); bind(mesh);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, mesh.data.subarray(0, mesh.count * 7));
+  gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
+
+  gl.useProgram(glyphProg); uniform(glyphProg, 'scan', scan); uniform(glyphProg, 'px', pixel); bind(points);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, points.data.subarray(0, points.count * 9));
+  uniform(glyphProg, 'halo', 0); uniform(glyphProg, 'grow', 1); uniform(glyphProg, 'bias', 4);
+  gl.drawArrays(gl.POINTS, 0, points.count);
+
+  gl.depthMask(false); gl.blendFunc(gl.SRC_ALPHA, gl.ONE);      // soft additive glow
+  uniform(glyphProg, 'halo', scan > -100 ? 0.05 : 0.028); uniform(glyphProg, 'grow', 2.6);
+  gl.drawArrays(gl.POINTS, 0, points.count);
+}
+
+/* ---------- inspector panel ---------- */
+const PHASES = [
+  { at: 0.00, path: 'episodes/rose.py > grow_stem()', label: 'STEM', line: 20, code: `def grow_stem(t: float) -> Tube:
+    """Sweep a ring along a bent spline."""
+    curve = Bezier(ROOT, C1, C2, CROWN)
+    k = ease_in_out(t / 0.12)
+    tube = Tube(radius=9.0, taper=0.66)
+    for s in linspace(0.0, k, 112):
+        p, tan = curve.at(s), curve.tan(s)
+        ring = frame(p, tan).circle(sides=7)
+        tube.push(ring, tint=GREEN[s])
+    tube.sway(amp=0.04, freq=1.3)
+    return tube` },
+  { at: 0.12, path: 'episodes/rose.py > grow_leaves()', label: 'LEAVES', line: 42, code: `def grow_leaves(stem: Tube, t: float):
+    """Serrated blades with open veins."""
+    specs = [(0.27, 156), (0.47, 29), (0.68, 139)]
+    for i, (at, yaw) in enumerate(specs):
+        g = ease(remap(t, 0.12 + i * 0.02))
+        blade = Blade(length=132, width=37)
+        blade.serrate(teeth=11, depth=0.2)
+        blade.veins(count=7, gap=0.17)
+        blade.droop(22 * g)
+        stem.attach(blade, at=at, yaw=yaw)
+    return stem` },
+  { at: 0.26, path: 'episodes/rose.py > grow_petals()', label: 'BLOOM', line: 66, code: `def grow_petals(head: Node, t: float):
+    """Unfurl rings from the centre out."""
+    theta = 0.0
+    for ring, n in enumerate(RINGS):
+        k = ease(remap(t, 0.26 + ring * 0.028))
+        for _ in range(n):
+            theta += GOLDEN_ANGLE
+            petal = cup(RADIUS[ring], HEIGHT[ring])
+            petal.ruffle(freq=7.5, amp=ring)
+            petal.open(k)
+            head.add(petal.rotate_y(theta))` },
+  { at: 0.50, path: 'engine/sampling.py > lay_text()', label: 'SAMPLING', line: 88, code: `def lay_text(mesh: Mesh, t: float):
+    """Snap glyphs onto the surface."""
+    rng = Random(seed=5025)
+    tight = smoothstep(0.50, 0.65, t)
+    for face in mesh.faces:
+        u, v = face.stratified(rng)
+        jitter = lerp(4.0, 0.4, tight)
+        p = face.point(u, v) + rng.disc(jitter)
+        shade = lambert(face.normal, KEY)
+        rim = 1.0 if v > 0.83 else shade
+        yield Glyph(p, PALETTE[rim])` },
+  { at: 0.65, path: 'episodes/rose.py > pose()', label: 'FULL BLOOM', line: 112, code: `def pose(scene: Scene, time: float):
+    """Gentle breathing and sway."""
+    sway = sin(time * 0.9) * 7.0
+    breathe = 1.0 + sin(time * 1.6) * 0.022
+    spin = TAU * time / 19.0       # two turns per loop
+    scene.stem.bend(sway)
+    scene.head.follow(scene.stem.tip)
+    scene.head.scale(breathe)
+    scene.head.rotate_y(spin)
+    for leaf in scene.leaves:
+        leaf.flutter(time, amp=0.035)` },
+  { at: 0.73, path: 'engine/particles.py > drift()', label: 'DRIFT', line: 134, code: `def drift(motes: Pool, time: float):
+    """Embers peel off and rise."""
+    for m in motes:
+        age = fract(time / m.life + m.offset)
+        x = m.x0 + m.wind * age
+        y = m.y0 - m.rise * age
+        x += sin(time * 1.7 + m.phase) * 7
+        alpha = sin(age * pi)
+        size = m.size * (1 - age * 0.35)
+        m.draw(x, y, size, alpha)
+    return motes` },
+  { at: 0.82, path: 'engine/render.py > render_frame()', label: 'RENDER', line: 156, code: `def render_frame(scene: Scene, i: int):
+    """Sort, stamp, bloom, composite."""
+    buf = scene.collect_glyphs()
+    buf.sort(key=lambda g: g.depth)
+    frame = Canvas(540, 960, BLACK)
+    for g in buf:
+        frame.stamp(ATLAS[g.char], g.xy)
+    glow = frame.downsample(4).blur()
+    frame.add(glow, gain=pulse(i))
+    frame.fade(smoothstep(0.92, 1.0, i))
+    return frame` }
+];
+const KEYWORDS = /^(def|for|in|return|yield|if|else|lambda|float|int)$/;
+const TOKEN = /("""[^"]*"""|"[^"]*")|(\b\d+(?:\.\d+)?\b)|([A-Za-z_]\w*)(?=(\())?|(\s+)|(.)/g;
+for (const ph of PHASES) {
+  ph.rows = ph.code.split('\n').map(line => Array.from(line.matchAll(TOKEN), m => {
+    let color = '#c9d1d9';
+    if (m[1]) color = '#8b949e';
+    else if (m[2]) color = '#79c0ff';
+    else if (m[3]) color = KEYWORDS.test(m[3]) ? '#ff7b72' : m[4] ? '#d2a8ff'
+      : /^[A-Z][A-Z_]+$/.test(m[3]) ? '#ffa657' : '#c9d1d9';
+    else if (m[6]) color = '#8b949e';
+    return { text: m[0], color, col: m.index };
+  }));
+}
+
+function drawPanel(u, frame, glyphs) {
+  let idx = 0;
+  while (idx + 1 < PHASES.length && u >= PHASES[idx + 1].at) idx++;
+  const ph = PHASES[idx], end = idx + 1 < PHASES.length ? PHASES[idx + 1].at : 1;
+  const local = span(u, ph.at, end);
+
+  ctx.fillStyle = '#07090c'; ctx.fillRect(0, SPLIT, W, H - SPLIT);
+  ctx.fillStyle = '#0d1117'; ctx.fillRect(0, SPLIT, W, 32); ctx.fillRect(0, H - 34, W, 34);
+  ctx.fillStyle = '#262c36';
+  ctx.fillRect(0, SPLIT, W, 1); ctx.fillRect(0, SPLIT + 32, W, 1); ctx.fillRect(0, H - 34, W, 1);
+
+  ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+  ctx.font = `11.5px ${MONO}`;
+  ctx.fillStyle = '#e4e4e7'; ctx.fillRect(14, SPLIT + 13, 6, 6);
+  ctx.fillStyle = '#c9d1d9'; ctx.fillText(ph.path, 28, SPLIT + 17);
+  ctx.textAlign = 'right'; ctx.fillStyle = '#ffffff'; ctx.fillText(ph.label, W - 14, SPLIT + 17);
+
+  const top = SPLIT + 49, lh = 21;
+  const blend = idx === 0 ? 1 : ease(span(u, ph.at, ph.at + 0.022));
+  const pos = 1 + ease(span(local, 0, 1)) * (ph.rows.length - 3);
+  const y0 = top + pos * lh - lh / 2;
+  ctx.fillStyle = 'rgba(255,255,255,0.09)'; ctx.fillRect(0, y0, W, lh);
+  ctx.fillStyle = '#e4e4e7'; ctx.fillRect(0, y0, 3, lh);
+  ctx.font = `12px ${MONO}`;
+  const cw = ctx.measureText('M').width;
+  const code = (p, alpha, shift) => {
+    if (alpha <= 0) return;
+    ctx.globalAlpha = alpha;
+    p.rows.forEach((row, i) => {
+      const y = top + i * lh + shift;
+      ctx.textAlign = 'right';
+      ctx.fillStyle = Math.abs(i - pos) < 0.5 ? '#ffffff' : '#484f58';
+      ctx.fillText(p.line + i, 36, y);
+      ctx.textAlign = 'left';
+      for (const tk of row) { ctx.fillStyle = tk.color; ctx.fillText(tk.text, 52 + tk.col * cw, y); }
+    });
+    ctx.globalAlpha = 1;
+  };
+  if (blend < 1) code(PHASES[idx - 1], clamp(1 - blend * 2), -8 * blend);
+  code(ph, idx === 0 ? 1 : clamp(blend * 2 - 1), 8 * (1 - blend));
+
+  const fy = H - 17;
+  ctx.font = `11px ${MONO}`; ctx.fillStyle = '#8b949e';
+  ctx.fillText(`frame ${String(Math.min(FRAMES, Math.floor(frame) + 1)).padStart(3, '0')}/${FRAMES}`, 14, fy);
+  ctx.textAlign = 'right'; ctx.fillText(`glyphs ${String(glyphs).padStart(5, '0')}`, W - 14, fy);
+  const bx = 150, bw = 220;
+  for (let i = 0; i < 28; i++) {
+    ctx.fillStyle = i / 28 < u ? '#e4e4e7' : '#21262d';
+    ctx.fillRect(bx + i * bw / 28, fy - 4, bw / 28 - 2, 8);
+  }
+}
+
+/* ---------- frame ---------- */
+function render(clock) {
+  const u = clock / DURATION, time = clock;
+  const life = ease(span(u, 0.10, 0.65));
+  cam.spin = u * TAU * 2;                          // two full turns per loop, seamless
+  cam.sway = Math.sin(TAU * u * 6) * 7 * life;
+  const breathe = 1 + Math.sin(TAU * u * 10) * 0.022 * life;
+  const jit = lerp(3.4, 0.4, ease(span(u, 0.50, 0.65)));
+  stemAt(1);
+  const c = Math.cos(cam.spin), s = Math.sin(cam.spin);
+  const rx = sp.x * c + sp.z * s, rz = sp.z * c - sp.x * s;
+  cam.hx = rx; cam.hy = sp.y * 0.99 - rz * 0.14; cam.hz = rz * 0.99 + sp.y * 0.14;
+
+  points.count = 0; mesh.count = 0;
+  buildStem(u, jit);
+  buildLeaves(u, time, jit);
+  buildSepals(u);
+  buildRose(u, breathe, jit);
+  buildMotes(u);
+  const passT = span(u, 0.82, 0.92);
+  drawPlant(passT > 0 && passT < 1 ? lerp(-60, SPLIT + 60, ease(passT)) : -999);
+
+  ctx.setTransform(ui.width / W, 0, 0, ui.height / (H - SPLIT), 0, -SPLIT * ui.height / (H - SPLIT));
+  drawPanel(u, Math.floor(u * FRAMES), points.count);
+  if (showFps) { ctx.textAlign = 'center'; ctx.fillStyle = '#4ade80'; ctx.fillText(`${fps.toFixed(0)} fps`, W / 2, SPLIT + 17); }
+
+  veilEl.style.opacity = Math.max(ease(span(u, 0.95, 0.999)), 1 - ease(span(u, 0, 0.015)));
+}
+
+/* ---------- loop ---------- */
+let raf = 0, prev = null, clock = 0, paused = false, dirty = true, showFps = false, fps = 60;
+function tick(now) {
+  const dt = prev === null ? 0 : clamp((now - prev) / 1000, 0, 0.1);
+  prev = now;
+  if (dt > 0) fps += (1 / dt - fps) * 0.05;
+  if (!paused) clock = (clock + dt) % DURATION;
+  if (!paused || dirty) { render(clock); dirty = false; }
+  raf = requestAnimationFrame(tick);
+}
+const start = () => { cancelAnimationFrame(raf); prev = null; raf = requestAnimationFrame(tick); };
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); paused = !paused; }
+  if (e.code === 'KeyF') { showFps = !showFps; dirty = true; }
+});
+addEventListener('resize', () => { resize(); dirty = true; });
+addEventListener('pagehide', () => cancelAnimationFrame(raf));
+addEventListener('pageshow', e => { if (e.persisted) start(); });
+glCanvas.addEventListener('webglcontextlost', e => e.preventDefault());
+glCanvas.addEventListener('webglcontextrestored', () => location.reload());
+
+const seek = /t=([\d.]+)/.exec(location.hash);
+if (seek) { clock = clamp(parseFloat(seek[1]), 0, 0.999) * DURATION; paused = true; }
+resize();
+start();
+})();
+</script>
+</body>
+</html>
